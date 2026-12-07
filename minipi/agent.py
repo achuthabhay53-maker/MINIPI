@@ -1,10 +1,11 @@
-"""LangGraph agent: agent -> (approval gate) -> tools -> agent."""
+"""LangGraph agent: compact -> agent -> (approval gate) -> tools -> compact -> ..."""
 import os
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import StateGraph, MessagesState, START, END
 from langgraph.types import interrupt
 
+from .compaction import compact_state
 from .tools import TOOLS, DANGEROUS
 
 SYSTEM = SystemMessage(
@@ -13,6 +14,11 @@ SYSTEM = SystemMessage(
     "correct edits and explain what you did briefly."
 )
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
+DEFAULT_COMPACT_TOKENS = 30_000
+
+
+class AgentState(MessagesState):
+    summary: str  # running summary of compacted history (see compaction.py)
 
 
 def make_model(name: str | None = None):
@@ -21,14 +27,28 @@ def make_model(name: str | None = None):
     return init_chat_model(name, model_provider="google_genai", **kwargs)
 
 
-def build_graph(checkpointer, model_name: str | None = None, model=None):
-    """`model` lets tests inject a fake chat model (must support bind_tools)."""
-    llm = (model or make_model(model_name)).bind_tools(TOOLS)
+def build_graph(checkpointer, model_name: str | None = None, model=None,
+                compact_tokens: int | None = None):
+    """`model` lets tests inject a fake chat model (must support bind_tools).
+    History is summarized once it exceeds `compact_tokens` (env MINIPI_COMPACT_TOKENS)."""
+    base = model or make_model(model_name)
+    llm = base.bind_tools(TOOLS)
+    threshold = compact_tokens or int(
+        os.getenv("MINIPI_COMPACT_TOKENS", DEFAULT_COMPACT_TOKENS))
 
-    def call_model(state: MessagesState):
-        return {"messages": [llm.invoke([SYSTEM, *state["messages"]])]}
+    def compact(state: AgentState):
+        return compact_state(base, state["messages"], state.get("summary", ""),
+                             threshold) or {}
 
-    def run_tools(state: MessagesState):
+    def call_model(state: AgentState):
+        system = SYSTEM
+        if state.get("summary"):
+            system = SystemMessage(
+                SYSTEM.content + "\n\nSummary of the earlier conversation "
+                "(older messages were compacted):\n" + state["summary"])
+        return {"messages": [llm.invoke([system, *state["messages"]])]}
+
+    def run_tools(state: AgentState):
         calls = state["messages"][-1].tool_calls
         # 1) approval pass first, so no side effects run before an interrupt re-executes
         decisions = {}
@@ -48,13 +68,15 @@ def build_graph(checkpointer, model_name: str | None = None, model=None):
             out.append(ToolMessage(str(result), tool_call_id=c["id"], name=c["name"]))
         return {"messages": out}
 
-    def route(state: MessagesState):
+    def route(state: AgentState):
         return "tools" if state["messages"][-1].tool_calls else END
 
-    g = StateGraph(MessagesState)
+    g = StateGraph(AgentState)
+    g.add_node("compact", compact)
     g.add_node("agent", call_model)
     g.add_node("tools", run_tools)
-    g.add_edge(START, "agent")
+    g.add_edge(START, "compact")
+    g.add_edge("compact", "agent")
     g.add_conditional_edges("agent", route, ["tools", END])
-    g.add_edge("tools", "agent")
+    g.add_edge("tools", "compact")
     return g.compile(checkpointer=checkpointer)

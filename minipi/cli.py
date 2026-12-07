@@ -10,7 +10,8 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 
-from .agent import build_graph
+from .agent import build_graph, make_model
+from .compaction import compact_state, estimate_tokens
 
 console = Console()
 
@@ -48,7 +49,7 @@ def main():
     graph = build_graph(saver)
     thread = str(uuid.uuid4())[:8]
     console.print(f"[bold]minipi[/] session [green]{thread}[/]  "
-                  "(/new, /resume <id>, /exit)")
+                  "(/new, /resume <id>, /compact, /exit)")
     while True:
         try:
             text = console.input("[bold magenta]> [/]").strip()
@@ -67,6 +68,19 @@ def main():
             console.print(f"resumed {thread}")
             continue
         config = {"configurable": {"thread_id": thread}}
+        if text == "/compact":
+            values = graph.get_state(config).values
+            msgs = values.get("messages", [])
+            upd = compact_state(make_model(), msgs, values.get("summary", ""),
+                                threshold=0, force=True)
+            if upd is None:
+                console.print("nothing to compact yet")
+            else:
+                graph.update_state(config, upd, as_node="compact")
+                after = graph.get_state(config).values["messages"]
+                console.print(f"compacted: ~{estimate_tokens(msgs)} -> "
+                              f"~{estimate_tokens(after)} tokens (+ summary)")
+            continue
         run_turn(graph, {"messages": [("user", text)]}, config)
 
 
