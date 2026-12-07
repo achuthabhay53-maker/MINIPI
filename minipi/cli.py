@@ -12,6 +12,14 @@ from rich.panel import Panel
 
 from .agent import build_graph, make_model
 from .compaction import compact_state, estimate_tokens
+from .plugins import GLOBAL_DIR, load_extensions, project_dir
+from .tools import TOOLS
+
+BUILTIN_COMMANDS = {
+    "new": "start a new session", "resume": "resume <id>: switch to a session",
+    "compact": "summarize older history now", "extensions": "list loaded extensions",
+    "help": "show commands", "exit": "quit",
+}
 
 console = Console()
 
@@ -46,10 +54,19 @@ def main():
     db = Path.home() / ".minipi" / "sessions.db"
     db.parent.mkdir(exist_ok=True)
     saver = SqliteSaver(sqlite3.connect(db, check_same_thread=False))
-    graph = build_graph(saver)
+    dirs = [GLOBAL_DIR]
+    proj = project_dir()
+    if proj.is_dir() and any(proj.glob("*.py")):
+        # extensions are arbitrary code, so project-local ones need consent
+        ans = console.input(f"[yellow]Load project extensions from {proj}? (y/n) [/]")
+        if ans.strip().lower().startswith("y"):
+            dirs.append(proj)
+    registry = load_extensions(dirs, reserved_tools={t.name for t in TOOLS})
+    for path, err in registry.errors.items():
+        console.print(f"[red]extension failed:[/] {path}: {err}")
+    graph = build_graph(saver, registry=registry)
     thread = str(uuid.uuid4())[:8]
-    console.print(f"[bold]minipi[/] session [green]{thread}[/]  "
-                  "(/new, /resume <id>, /compact, /exit)")
+    console.print(f"[bold]minipi[/] session [green]{thread}[/]  (/help for commands)")
     while True:
         try:
             text = console.input("[bold magenta]> [/]").strip()
@@ -59,6 +76,30 @@ def main():
             continue
         if text == "/exit":
             break
+        if text == "/help":
+            for n, h in BUILTIN_COMMANDS.items():
+                console.print(f"  /{n}  [dim]{h}[/]")
+            for n, c in registry.commands.items():
+                console.print(f"  /{n}  [dim]{c.help} (extension)[/]")
+            continue
+        if text == "/extensions":
+            for path in registry.loaded:
+                console.print(f"  [green]ok[/] {path}")
+            for t in registry.tools:
+                flag = " [yellow](needs approval)[/]" if t.name in registry.dangerous else ""
+                console.print(f"  tool {t.name}{flag}")
+            if not registry.loaded and not registry.errors:
+                console.print(f"  none. Put .py files in {GLOBAL_DIR}")
+            continue
+        if text.startswith("/") and text[1:].split(maxsplit=1)[0] in registry.commands:
+            name, _, arg = text[1:].partition(" ")
+            try:
+                out = registry.commands[name].fn(arg.strip())
+            except Exception as e:
+                out = f"[red]command failed:[/] {e}"
+            if out:
+                console.print(out)
+            continue
         if text == "/new":
             thread = str(uuid.uuid4())[:8]
             console.print(f"new session {thread}")

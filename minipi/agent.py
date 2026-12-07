@@ -6,6 +6,7 @@ from langgraph.graph import StateGraph, MessagesState, START, END
 from langgraph.types import interrupt
 
 from .compaction import compact_state
+from .plugins import Registry
 from .tools import TOOLS, DANGEROUS
 
 SYSTEM = SystemMessage(
@@ -13,7 +14,6 @@ SYSTEM = SystemMessage(
     "directory. Use tools to inspect and change files. Prefer small, "
     "correct edits and explain what you did briefly."
 )
-TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 DEFAULT_COMPACT_TOKENS = 30_000
 
 
@@ -28,11 +28,15 @@ def make_model(name: str | None = None):
 
 
 def build_graph(checkpointer, model_name: str | None = None, model=None,
-                compact_tokens: int | None = None):
+                compact_tokens: int | None = None, registry: Registry | None = None):
     """`model` lets tests inject a fake chat model (must support bind_tools).
     History is summarized once it exceeds `compact_tokens` (env MINIPI_COMPACT_TOKENS)."""
+    registry = registry or Registry()
+    all_tools = [*TOOLS, *registry.tools]
+    tools_by_name = {t.name: t for t in all_tools}
+    dangerous = DANGEROUS | registry.dangerous
     base = model or make_model(model_name)
-    llm = base.bind_tools(TOOLS)
+    llm = base.bind_tools(all_tools)
     threshold = compact_tokens or int(
         os.getenv("MINIPI_COMPACT_TOKENS", DEFAULT_COMPACT_TOKENS))
 
@@ -41,28 +45,35 @@ def build_graph(checkpointer, model_name: str | None = None, model=None,
                              threshold) or {}
 
     def call_model(state: AgentState):
-        system = SYSTEM
+        text = SYSTEM.content
+        if registry.prompts:
+            text += "\n\n" + "\n".join(registry.prompts)
         if state.get("summary"):
-            system = SystemMessage(
-                SYSTEM.content + "\n\nSummary of the earlier conversation "
-                "(older messages were compacted):\n" + state["summary"])
+            text += ("\n\nSummary of the earlier conversation "
+                     "(older messages were compacted):\n" + state["summary"])
+        system = SystemMessage(text)
         return {"messages": [llm.invoke([system, *state["messages"]])]}
 
     def run_tools(state: AgentState):
         calls = state["messages"][-1].tool_calls
         # 1) approval pass first, so no side effects run before an interrupt re-executes
+        # (extension hooks may veto a call; vetoed calls never reach approval)
+        blocked = {c["id"]: m for c in calls
+                   if (m := registry.check_tool_call(c["name"], c["args"]))}
         decisions = {}
         for c in calls:
-            if c["name"] in DANGEROUS:
+            if c["id"] not in blocked and c["name"] in dangerous:
                 decisions[c["id"]] = interrupt({"tool": c["name"], "args": c["args"]})
         # 2) execute
         out = []
         for c in calls:
-            if decisions.get(c["id"], True) is False:
+            if c["id"] in blocked:
+                result = blocked[c["id"]]
+            elif decisions.get(c["id"], True) is False:
                 result = "User denied this action."
             else:
                 try:
-                    result = TOOLS_BY_NAME[c["name"]].invoke(c["args"])
+                    result = tools_by_name[c["name"]].invoke(c["args"])
                 except Exception as e:  # surface errors to the model
                     result = f"Error: {e}"
             out.append(ToolMessage(str(result), tool_call_id=c["id"], name=c["name"]))
