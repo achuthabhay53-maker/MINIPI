@@ -1,0 +1,30 @@
+[project]
+name = "minipi"
+version = "0.1.0"
+description = "A minimal terminal coding agent built with LangGraph + Gemini"
+requires-python = ">=3.10"
+dependencies = [
+  "langgraph>=0.2",
+  "langgraph-checkpoint-sqlite",
+  "langchain>=0.3",
+  "langchain-google-genai>=2.1",
+  "rich",
+  "python-dotenv",
+]
+
+[project.scripts]
+minipi = "minipi.cli:main"
+minipi-eval = "minipi.evals.runner:main"
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["minipi", "minipi.evals"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
