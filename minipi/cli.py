@@ -1,4 +1,5 @@
 """Terminal UI: chat loop with streaming updates and approval prompts."""
+import os
 import sqlite3
 import uuid
 from pathlib import Path
@@ -18,7 +19,7 @@ from .tools import TOOLS
 BUILTIN_COMMANDS = {
     "new": "start a new session", "resume": "resume <id>: switch to a session",
     "compact": "summarize older history now", "extensions": "list loaded extensions",
-    "help": "show commands", "exit": "quit",
+    "model": "model <name>: switch model (keeps session)", "help": "show commands", "exit": "quit",
 }
 
 console = Console()
@@ -33,12 +34,14 @@ def run_turn(graph, inp, config):
                 if node == "__interrupt__":
                     interrupted = update[0].value
                     continue
-                for m in update["messages"]:
+                if not update:  # e.g. the compact node had nothing to do
+                    continue
+                for m in update.get("messages", []):
                     if node == "agent":
                         for c in m.tool_calls:
                             console.print(f"[cyan]-> {c['name']}[/] {c['args']}")
-                        if m.text():
-                            console.print(Markdown(m.text()))
+                        if m.text:
+                            console.print(Markdown(m.text))
                     else:
                         console.print(f"[dim]{str(m.content)[:300]}[/]")
         if not interrupted:
@@ -64,6 +67,7 @@ def main():
     registry = load_extensions(dirs, reserved_tools={t.name for t in TOOLS})
     for path, err in registry.errors.items():
         console.print(f"[red]extension failed:[/] {path}: {err}")
+    model_name = None
     graph = build_graph(saver, registry=registry)
     thread = str(uuid.uuid4())[:8]
     console.print(f"[bold]minipi[/] session [green]{thread}[/]  (/help for commands)")
@@ -99,6 +103,18 @@ def main():
                 out = f"[red]command failed:[/] {e}"
             if out:
                 console.print(out)
+            continue
+        if text.startswith("/model"):
+            name = text[6:].strip()
+            if not name:
+                console.print(f"model: {model_name or os.getenv('MINIPI_MODEL', 'gemini-2.5-flash')}")
+            else:
+                try:
+                    graph = build_graph(saver, model_name=name, registry=registry)
+                    model_name = name
+                    console.print(f"switched to {name}")
+                except Exception as e:
+                    console.print(f"[red]could not switch:[/] {e}")
             continue
         if text == "/new":
             thread = str(uuid.uuid4())[:8]
