@@ -32,6 +32,24 @@ def write_file(path: str, content: str) -> str:
 
 
 @tool
+def edit_file(path: str, old_string: str, new_string: str) -> str:
+    """Replace one exact occurrence of old_string with new_string in a file.
+    old_string must match exactly once (include surrounding lines to make it
+    unique); prefer this over write_file for changes to existing files."""
+    p = _safe(path)
+    text = p.read_text(encoding="utf-8")
+    if not old_string:
+        raise ValueError("old_string must not be empty")
+    n = text.count(old_string)
+    if n == 0:
+        raise ValueError("old_string not found; read the file and copy it exactly")
+    if n > 1:
+        raise ValueError(f"old_string matches {n} times; add more surrounding context")
+    p.write_text(text.replace(old_string, new_string, 1), encoding="utf-8")
+    return f"Edited {path}"
+
+
+@tool
 def list_files(pattern: str = "**/*") -> str:
     """List workspace files matching a glob pattern."""
     r = root()
@@ -51,5 +69,5 @@ def bash(command: str) -> str:
     return f"exit={r.returncode}\n{(r.stdout + r.stderr)[:10_000]}"
 
 
-TOOLS = [read_file, write_file, list_files, bash]
-DANGEROUS = {"write_file", "bash"}
+TOOLS = [read_file, write_file, edit_file, list_files, bash]
+DANGEROUS = {"write_file", "edit_file", "bash"}

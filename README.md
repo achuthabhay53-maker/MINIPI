@@ -9,8 +9,8 @@ Inspired by earendil-works/pi (design inspiration only).
     minipi
 
 ## Features
-- LangGraph loop (agent -> tools -> agent)
-- Tools: read_file, write_file, list_files, bash (paths sandboxed to the workspace)
+- LangGraph loop (agent -> tools -> agent) with token streaming
+- Tools: read_file, write_file, edit_file (diff shown at approval), list_files, bash (paths sandboxed to the workspace)
 - Human-in-the-loop approval for write_file / bash via `interrupt()`
 - Persistent sessions in SQLite (/new, /resume <id>)
 - Context compaction: when history exceeds `MINIPI_COMPACT_TOKENS` (default 30000),

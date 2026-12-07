@@ -34,4 +34,30 @@ def test_bash_runs_in_workspace(workspace):
 
 
 def test_dangerous_set():
-    assert DANGEROUS == {"write_file", "bash"}
+    assert DANGEROUS == {"write_file", "edit_file", "bash"}
+
+
+def test_edit_file_replaces_unique_match():
+    from minipi.tools import edit_file
+    write_file.invoke({"path": "f.py", "content": "a = 1\nb = 2\n"})
+    edit_file.invoke({"path": "f.py", "old_string": "b = 2", "new_string": "b = 3"})
+    assert read_file.invoke({"path": "f.py"}) == "a = 1\nb = 3\n"
+
+
+def test_edit_file_rejects_missing_ambiguous_and_empty():
+    from minipi.tools import edit_file
+    write_file.invoke({"path": "f.txt", "content": "x\nx\n"})
+    for old in ("nope", "x", ""):
+        with pytest.raises(ValueError):
+            edit_file.invoke({"path": "f.txt", "old_string": old, "new_string": "y"})
+    assert read_file.invoke({"path": "f.txt"}) == "x\nx\n"  # untouched
+
+
+def test_edit_file_blocks_path_escape():
+    from minipi.tools import edit_file
+    with pytest.raises(ValueError):
+        edit_file.invoke({"path": "../x", "old_string": "a", "new_string": "b"})
+
+
+def test_edit_file_is_approval_gated():
+    assert "edit_file" in DANGEROUS

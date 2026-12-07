@@ -1,4 +1,5 @@
 """Terminal UI: chat loop with streaming updates and approval prompts."""
+import difflib
 import os
 import sqlite3
 import uuid
@@ -25,30 +26,56 @@ BUILTIN_COMMANDS = {
 console = Console()
 
 
-def run_turn(graph, inp, config):
-    """Stream one turn; handle approval interrupts until the graph finishes."""
+def approval_text(req: dict) -> str:
+    """Human-readable approval prompt; edits are shown as a unified diff."""
+    args = req["args"]
+    if req["tool"] == "edit_file":
+        diff = difflib.unified_diff(
+            args.get("old_string", "").splitlines(), args.get("new_string", "").splitlines(),
+            "before", "after", lineterm="", n=2)
+        return f"edit_file {args.get('path')}\n" + "\n".join(diff)
+    return f"{req['tool']}\n{args}"
+
+
+def run_turn(graph, inp, config, out: Console | None = None):
+    """Stream one turn (tokens as they arrive); handle approval interrupts."""
+    out = out or console
     while True:
         interrupted = None
-        for chunk in graph.stream(inp, config, stream_mode="updates"):
-            for node, update in chunk.items():
+        streamed = False             # agent text already printed token by token
+        open_line = False            # a streamed line is still unterminated
+        for mode, data in graph.stream(inp, config, stream_mode=["messages", "updates"]):
+            if mode == "messages":
+                chunk, meta = data
+                if meta.get("langgraph_node") == "agent" and chunk.text:
+                    out.print(chunk.text, end="", markup=False, highlight=False)
+                    streamed = True
+                    open_line = True
+                continue
+            for node, update in data.items():
                 if node == "__interrupt__":
                     interrupted = update[0].value
                     continue
                 if not update:  # e.g. the compact node had nothing to do
                     continue
                 for m in update.get("messages", []):
+                    if open_line:
+                        out.print()
+                        open_line = False
                     if node == "agent":
                         for c in m.tool_calls:
-                            console.print(f"[cyan]-> {c['name']}[/] {c['args']}")
-                        if m.text:
-                            console.print(Markdown(m.text))
+                            out.print(f"[cyan]-> {c['name']}[/] {c['args']}")
+                        if m.text and not streamed:  # non-streaming fallback
+                            out.print(Markdown(m.text))
+                        streamed = False
                     else:
-                        console.print(f"[dim]{str(m.content)[:300]}[/]")
+                        out.print(f"[dim]{str(m.content)[:300]}[/]")
+        if open_line:
+            out.print()
         if not interrupted:
             return
-        console.print(Panel(f"{interrupted['tool']}\n{interrupted['args']}",
-                            title="Approve?", border_style="yellow"))
-        ok = console.input("[yellow]Allow? (y/n) [/]").strip().lower().startswith("y")
+        out.print(Panel(approval_text(interrupted), title="Approve?", border_style="yellow"))
+        ok = out.input("[yellow]Allow? (y/n) [/]").strip().lower().startswith("y")
         inp = Command(resume=ok)
 
 
