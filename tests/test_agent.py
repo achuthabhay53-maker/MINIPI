@@ -74,3 +74,10 @@ def test_tool_error_is_reported_not_raised(workspace):
     state = run([tool_call("read_file", {"path": "missing.txt"}), AIMessage("done")])
     tool_msgs = [m for m in state.values["messages"] if m.type == "tool"]
     assert tool_msgs[0].content.startswith("Error")
+
+
+def test_system_prompt_states_platform_and_shell():
+    from minipi.agent import SYSTEM
+    import platform
+    assert platform.system() in SYSTEM.content
+    assert "bash tool runs commands through" in SYSTEM.content

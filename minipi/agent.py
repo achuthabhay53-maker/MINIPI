@@ -1,5 +1,7 @@
 """LangGraph agent: compact -> agent -> (approval gate) -> tools -> compact -> ..."""
 import os
+import platform
+import sys
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import StateGraph, MessagesState, START, END
@@ -9,10 +11,23 @@ from .compaction import compact_state
 from .plugins import Registry
 from .tools import TOOLS, DANGEROUS
 
+
+def _environment_note() -> str:
+    if sys.platform == "win32":
+        shell = "cmd.exe (not bash: no ls/wc/grep/sed or other Unix tools)"
+    else:
+        shell = "/bin/sh"
+    return f"Platform: {platform.system()}. The bash tool runs commands through {shell}."
+
+
 SYSTEM = SystemMessage(
     "You are minipi, a concise coding agent working in the user's current "
     "directory. Use tools to inspect and change files. Prefer small, "
-    "correct edits and explain what you did briefly."
+    "correct edits and explain what you did briefly. "
+    "Prefer the built-in tools (list_files, read_file, edit_file) over shell "
+    "commands for inspecting and changing files, since shell syntax is "
+    "platform-specific. Never guess facts you can check with a tool. "
+    + _environment_note()
 )
 DEFAULT_COMPACT_TOKENS = 30_000
 

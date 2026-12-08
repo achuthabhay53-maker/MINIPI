@@ -51,7 +51,9 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
 
 @tool
 def list_files(pattern: str = "**/*") -> str:
-    """List workspace files matching a glob pattern."""
+    """List workspace files matching a glob pattern, relative to the workspace root.
+    '*.py' matches only the top-level folder; use '**/*.py' to include every
+    subdirectory. The default '**/*' lists everything."""
     r = root()
     files = [str(p.relative_to(r)) for p in r.glob(pattern)
              if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts]
