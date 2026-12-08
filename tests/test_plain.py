@@ -45,8 +45,8 @@ def test_plain_output_has_no_escape_codes_or_boxes(workspace):
     text = run_plain([call("read_file", {"path": "f.txt"}), AIMessage("It says **hello**.")])
     assert "\x1b" not in text                      # no ANSI colors/cursor codes
     assert not any(c in text for c in "╭╮│─┏┃")    # no box drawing
-    assert "-> read_file" in text and "   hello" in text
-    assert text.count("It says **hello**.") == 1   # raw text, printed once
+    assert "-> read_file f.txt" in text and "read_file f.txt: 1 lines read" in text
+    assert text.count("It says hello.") == 1       # plain text (** stripped), printed once
     assert text.endswith("\n")
 
 
@@ -63,10 +63,74 @@ def test_plain_denial(workspace):
     assert not (workspace / "a.txt").exists()
 
 
-def test_long_tool_output_is_trimmed(workspace):
-    (workspace / "big.txt").write_text("\n".join(f"line {i}" for i in range(50)))
-    text = run_plain([call("read_file", {"path": "big.txt"}), AIMessage("done")])
+def test_long_tool_output_is_trimmed_and_labelled():
+    out = []
+    ui = PlainTurnUI(write=out.append)
+    ui.tool_call("bash", {"command": "dir"})
+    ui.tool_result("bash", "\n".join(f"line {i}" for i in range(50)))
+    text = "".join(out)
+    assert "   bash: dir:" in text
     assert "line 4" in text and "line 5\n" not in text and "(45 more lines)" in text
+
+
+def test_parallel_results_are_matched_to_their_calls():
+    out = []
+    ui = PlainTurnUI(write=out.append)
+    ui.tool_call("read_file", {"path": "a.py"})
+    ui.tool_call("read_file", {"path": "b.py"})
+    ui.tool_result("read_file", "x\ny\nz")
+    ui.tool_result("read_file", "only one")
+    text = "".join(out)
+    assert "read_file a.py: 3 lines read" in text and "read_file b.py: 1 lines read" in text
+    assert "x\n" not in text                      # file contents are not dumped
+
+
+def test_write_approval_shows_real_code_once(workspace):
+    code = "def f():\n    return 1\n"
+    text = run_plain([call("write_file", {"path": "f.py", "content": code}), AIMessage("ok")],
+                     answers=["y"])
+    assert "    def f():" in text and "        return 1" in text    # real lines
+    assert "{'path'" not in text and "\\n" not in text              # no raw dict or \n escapes
+    assert text.count("write_file f.py") == 1
+
+
+def test_bash_approval_shows_the_command():
+    out = []
+    ui = PlainTurnUI(write=out.append, read=lambda p: "n")
+    assert ui.approve({"tool": "bash", "args": {"command": "pip install pypdf"}}) == "no"
+    assert "run command: pip install pypdf" in "".join(out)
+
+
+def test_blank_line_after_each_turn():
+    text = run_plain([AIMessage("hello")])
+    assert text.endswith("hello\n\n")
+
+
+def test_system_prompt_has_cwd_style_and_capability_note(workspace):
+    seen = []
+
+    class Capture(FakeLLM):
+        def invoke(self, messages):
+            seen.append(messages[0].content)
+            return super().invoke(messages)
+
+    from minipi.agent import PLAIN_STYLE
+    graph = build_graph(MemorySaver(), model=Capture([AIMessage("ok")]), extra_prompt=PLAIN_STYLE)
+    graph.invoke({"messages": [("user", "hi")]}, {"configurable": {"thread_id": "t"}})
+    system = seen[0]
+    assert f"Working directory: {workspace}" in system
+    assert "raw text, not Markdown" in system
+    assert "pypdf" in system                          # can write code that needs packages
+
+
+def test_describe_call_and_write_preview():
+    from minipi.turn import approval_text, describe_call
+    assert describe_call("read_file", {"path": "a.py"}) == "read_file a.py"
+    assert describe_call("bash", {"command": "dir"}) == "bash: dir"
+    assert describe_call("list_files", {}) == "list_files **/*"
+    long = approval_text({"tool": "write_file",
+                          "args": {"path": "x.py", "content": "\n".join(["l"] * 30)}})
+    assert long.startswith("write_file x.py (30 lines)") and "(10 more lines)" in long
 
 
 # ---- launcher ----
@@ -105,3 +169,19 @@ def test_launch_opens_new_console_on_windows(monkeypatch, workspace):
     launch.launch([], popen=lambda cmd, **kw: seen.update(cmd=cmd, **kw))
     assert seen["creationflags"] == 16
     assert seen["cwd"] == str(workspace)
+
+
+def test_markdown_marks_are_stripped_even_across_tokens():
+    out = []
+    ui = PlainTurnUI(write=out.append)
+    for piece in ["Use `py", "pdf` and *", "*bold*", "* text, 2 * 3 = 6*"]:
+        ui.token(piece)
+    ui.end_message()
+    assert "".join(out) == "Use pypdf and bold text, 2 * 3 = 6*\n"
+
+
+def test_message_fallback_is_cleaned_too():
+    out = []
+    ui = PlainTurnUI(write=out.append)
+    ui.message("run `python x.py` **now**")
+    assert "".join(out) == "run python x.py now\n"

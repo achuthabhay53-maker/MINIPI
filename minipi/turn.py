@@ -85,15 +85,36 @@ def drive_turn(graph, inp, config, ui: TurnUI, auto_allow: set[str] | None = Non
         ui.finish()
 
 
-def approval_text(req: dict) -> str:
-    """Human-readable approval text; edits are shown as a unified diff."""
-    args = req["args"]
-    if req["tool"] == "edit_file":
+def describe_call(name: str, args: dict) -> str:
+    """One short line for a tool call, e.g. 'read_file calc.py' or 'bash: dir /b'."""
+    if name in ("read_file", "write_file", "edit_file"):
+        return f"{name} {args.get('path', '')}"
+    if name == "list_files":
+        return f"list_files {args.get('pattern', '**/*')}"
+    if name == "bash":
+        return f"bash: {args.get('command', '')}"
+    compact = ", ".join(f"{k}={str(v)[:40]}" for k, v in args.items())
+    return f"{name}({compact})"
+
+
+def approval_text(req: dict, max_lines: int = 20) -> str:
+    """Human-readable approval text: first line says what will happen, the rest shows
+    it (a diff for edits, the real file content for writes, the command for bash)."""
+    tool, args = req["tool"], req["args"]
+    if tool == "edit_file":
         diff = difflib.unified_diff(
             args.get("old_string", "").splitlines(), args.get("new_string", "").splitlines(),
             "before", "after", lineterm="", n=2)
         return f"edit_file {args.get('path')}\n" + "\n".join(diff)
-    return f"{req['tool']}\n{args}"
+    if tool == "write_file":
+        lines = str(args.get("content", "")).splitlines()
+        shown = lines[:max_lines]
+        if len(lines) > max_lines:
+            shown.append(f"... ({len(lines) - max_lines} more lines)")
+        return f"write_file {args.get('path')} ({len(lines)} lines)\n" + "\n".join(shown)
+    if tool == "bash":
+        return f"run command: {args.get('command', '')}"
+    return f"{tool}\n{args}"
 
 
 def repair_dangling(graph, config) -> bool:

@@ -2,6 +2,8 @@
 import os
 import platform
 import sys
+from pathlib import Path
+
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import StateGraph, MessagesState, START, END
@@ -31,7 +33,24 @@ SYSTEM = SystemMessage(
     "yourself (list files, then read the main ones) and give a concrete answer "
     "that names specific files and functions. Do not ask the user which file to "
     "look at unless the request is genuinely ambiguous. "
+    "Your tools only read and write text files, but that does not limit the code "
+    "you can write: you can write programs for any task, including ones that need "
+    "third-party packages (for example pypdf for PDFs); name the package to install. "
+    "When asked to write a program or function, save complete, working code to a "
+    "file with write_file (never placeholders, commented-out code or `pass` stubs), "
+    "then say in one or two sentences what it does and how to run it. "
+    "A request to explain the files (even 'in short') always means: list them, read "
+    "every source file with read_file, then say in one or two sentences what each one "
+    "does. A list of file names alone is never an acceptable answer. Never describe a "
+    "file you have not read; do not guess from file names. "
+    "When you need tools, call them first and write nothing else in that message; "
+    "write your answer only after you have the tool results. "
     + _environment_note()
+)
+
+PLAIN_STYLE = (
+    "The user's terminal shows raw text, not Markdown. Write plain text: no **bold**, "
+    "no backticks, no # headings, no tables. Use '- ' for lists."
 )
 DEFAULT_COMPACT_TOKENS = 30_000
 
@@ -47,9 +66,11 @@ def make_model(name: str | None = None):
 
 
 def build_graph(checkpointer, model_name: str | None = None, model=None,
-                compact_tokens: int | None = None, registry: Registry | None = None):
+                compact_tokens: int | None = None, registry: Registry | None = None,
+                extra_prompt: str | None = None):
     """`model` lets tests inject a fake chat model (must support bind_tools).
-    History is summarized once it exceeds `compact_tokens` (env MINIPI_COMPACT_TOKENS)."""
+    History is summarized once it exceeds `compact_tokens` (env MINIPI_COMPACT_TOKENS).
+    `extra_prompt` adds front-end specific instructions (e.g. PLAIN_STYLE)."""
     registry = registry or Registry()
     all_tools = [*TOOLS, *registry.tools]
     tools_by_name = {t.name: t for t in all_tools}
@@ -64,7 +85,11 @@ def build_graph(checkpointer, model_name: str | None = None, model=None,
                              threshold) or {}
 
     def call_model(state: AgentState):
-        text = SYSTEM.content
+        # cwd is read per call: the user can ask "which folder?", and evals chdir
+        text = (SYSTEM.content + f"\nWorking directory: {Path.cwd()} (you already know "
+                "this; answer questions about it directly, without a tool call)")
+        if extra_prompt:
+            text += "\n\n" + extra_prompt
         if registry.prompts:
             text += "\n\n" + "\n".join(registry.prompts)
         if state.get("summary"):

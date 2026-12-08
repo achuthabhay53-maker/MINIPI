@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 import uuid
+from collections import deque
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,11 +14,11 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 
 from . import tracing
-from .agent import build_graph, make_model
+from .agent import PLAIN_STYLE, build_graph, make_model
 from .compaction import compact_state, estimate_tokens
 from .plugins import GLOBAL_DIR, load_extensions, project_dir
 from .tools import TOOLS
-from .turn import approval_text, drive_turn, repair_dangling, resolve_approval
+from .turn import approval_text, describe_call, drive_turn, repair_dangling, resolve_approval
 from .ui import StreamView, make_reader
 
 BUILTIN_COMMANDS = {
@@ -51,7 +52,7 @@ class RichTurnUI:
         self.view.print(Markdown(text))
 
     def tool_call(self, name, args):
-        self.view.print(f"[cyan]-> {name}[/] {args}")
+        self.view.print(f"[cyan]->[/] {describe_call(name, args)}", markup=True, highlight=False)
 
     def tool_result(self, name, content):
         self.view.print(f"[dim]{content[:300]}[/]")
@@ -81,7 +82,9 @@ class PlainTurnUI:
     def __init__(self, write=None, read=input):
         self.write = write or (lambda s: (sys.stdout.write(s), sys.stdout.flush()))
         self.read = read
-        self._open = False  # a streamed answer is mid-line
+        self._open = False      # a streamed answer is mid-line
+        self._held = ""         # a trailing '*' waiting for the next token
+        self._pending = deque()  # tool calls awaiting results (same order as results)
 
     def _line(self, text=""):
         self.end_message()
@@ -90,36 +93,66 @@ class PlainTurnUI:
     def thinking(self):
         pass
 
+    def _clean(self, text):
+        """Drop Markdown emphasis/code marks the model adds anyway (` and **).
+        A trailing '*' is held back in case the next token completes a '**'."""
+        text = (self._held + text).replace("`", "").replace("**", "")
+        self._held = ""
+        if text.endswith("*"):
+            text, self._held = text[:-1], "*"
+        return text
+
     def token(self, text):
-        self.write(text)
-        self._open = not text.endswith("\n")
+        text = self._clean(text)
+        if text:
+            self.write(text)
+            self._open = not text.endswith("\n")
 
     def end_message(self):
+        if self._held:                 # a lone '*' at the very end was real text
+            self.write(self._held)
+            self._held, self._open = "", True
         if self._open:
             self.write("\n")
             self._open = False
 
     def message(self, text):
-        self._line(text)
+        self.end_message()
+        cleaned = self._clean(text) + self._held   # whole message: nothing to hold back
+        self._held = ""
+        self._line(cleaned)
 
     def tool_call(self, name, args):
-        self._line(f"-> {name} {args}")
+        self._pending.append((name, args))
+        self._line(f"-> {describe_call(name, args)}")
 
     def tool_result(self, name, content):
-        lines = content.strip().splitlines() or [""]
-        shown = [ln[:200] for ln in lines[:5]]
+        # Results arrive in call order, possibly after several calls (parallel tools),
+        # so each result is labelled with the call it belongs to.
+        call_name, args = self._pending.popleft() if self._pending else (name, {})
+        label = describe_call(call_name, args) if args else name
+        text = content.strip()
+        if call_name == "read_file" and not text.startswith("Error"):
+            self._line(f"   {label}: {len(content.splitlines())} lines read")
+            return
+        lines = text.splitlines() or [""]
+        if len(lines) == 1:
+            self._line(f"   {lines[0][:200]}")
+            return
+        self._line(f"   {label}:")
+        for ln in lines[:5]:
+            self._line("     " + ln[:200])
         if len(lines) > 5:
-            shown.append(f"... ({len(lines) - 5} more lines)")
-        for ln in shown:
-            self._line("   " + ln)
+            self._line(f"     ... ({len(lines) - 5} more lines)")
 
     def notice(self, text):
         self._line(text)
 
     def approve(self, req):
-        self._line()
-        for ln in approval_text(req).splitlines():
-            self._line("  " + ln)
+        body = approval_text(req).splitlines()
+        # the "-> tool path" line is already on screen, so show only the details
+        for ln in (body[1:] if len(body) > 1 else body):
+            self._line("    " + ln)
         answer = self.read(f"Allow {req['tool']}? (y = yes, n = no, a = always this session) ")
         answer = answer.strip().lower()
         return "always" if answer.startswith("a") else "yes" if answer.startswith("y") else "no"
@@ -129,6 +162,7 @@ class PlainTurnUI:
 
     def finish(self):
         self.end_message()
+        self.write("\n")  # blank line between turns
 
 
 def ask_approval(out: Console, req: dict, auto_allow: set[str]) -> bool:
@@ -211,7 +245,8 @@ def _run(args):
         console.print(f"[red]extension failed:[/] {path}: {err}")
 
     model_name = None
-    graph = build_graph(saver, registry=registry)
+    style = PLAIN_STYLE if plain else None
+    graph = build_graph(saver, registry=registry, extra_prompt=style)
     thread = str(uuid.uuid4())[:8]
     auto_allow: set[str] = set()   # tools the user chose to always allow this session
     ctx_tokens = 0                 # rough size of the current history, for the status bar
@@ -272,7 +307,8 @@ def _run(args):
                 console.print(f"model: {model_name or os.getenv('MINIPI_MODEL', 'gemini-2.5-flash')}")
             else:
                 try:
-                    graph = build_graph(saver, model_name=name, registry=registry)
+                    graph = build_graph(saver, model_name=name, registry=registry,
+                                        extra_prompt=style)
                     model_name = name
                     console.print(f"switched to {name}")
                 except Exception as e:
