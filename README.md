@@ -91,7 +91,16 @@ flowchart LR
 - **Context compaction.** Past `MINIPI_COMPACT_TOKENS`, older turns are summarized into a
   running summary that is injected into the system prompt. Cuts happen only at user-message
   boundaries, so a tool call is never separated from its result (which providers reject).
-- **Streaming.** Tokens are printed as they arrive, with a fallback for non-streaming models.
+- **Streaming.** Tokens are rendered live as Markdown while they arrive (with a spinner while
+  the model thinks), with a fallback for non-streaming models.
+- **Terminal UI** (`prompt_toolkit` + `rich`): arrow-key history that persists across runs,
+  Tab-completion of `/commands` (including extension commands), multi-line input
+  (Alt+Enter or Ctrl+J for a new line, Enter sends), and a status bar showing model, session,
+  approximate context size, and always-allowed tools.
+- **Approvals.** `(y)es / (n)o / (a)lways for this tool this session`. Extension hooks can
+  still veto a call even after "always".
+- **Ctrl+C safety.** Interrupting mid-turn closes any unfinished tool call so the history
+  stays valid and the session can continue.
 
 ### Extensions
 
@@ -212,7 +221,8 @@ minipi/
   compaction.py   history summarization
   tracing.py      local JSONL tracing (callback handler)
   plugins.py      extension loader and API
-  cli.py          terminal UI, streaming, slash commands
+  cli.py          chat loop, approvals, slash commands
+  ui.py           line editor (history, completion) and live streaming view
   evals/          eval tasks and runner
 tests/            pytest suite (no API key needed)
 examples/extensions/

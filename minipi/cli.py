@@ -1,4 +1,4 @@
-"""Terminal UI: chat loop with streaming updates and approval prompts."""
+"""Terminal UI: chat loop with streaming, approvals, history, completion, status bar."""
 import difflib
 import os
 import sqlite3
@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
+from langchain_core.messages import ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from rich.console import Console
@@ -17,12 +18,14 @@ from .agent import build_graph, make_model
 from .compaction import compact_state, estimate_tokens
 from .plugins import GLOBAL_DIR, load_extensions, project_dir
 from .tools import TOOLS
+from .ui import StreamView, make_reader
 
 BUILTIN_COMMANDS = {
     "new": "start a new session", "resume": "resume <id>: switch to a session",
     "compact": "summarize older history now", "extensions": "list loaded extensions",
     "model": "model <name>: switch model (keeps session)",
-    "trace": "show model/tool call stats for this session", "help": "show commands", "exit": "quit",
+    "trace": "show model/tool call stats for this session", "help": "show commands",
+    "exit": "quit",
 }
 
 console = Console()
@@ -39,46 +42,74 @@ def approval_text(req: dict) -> str:
     return f"{req['tool']}\n{args}"
 
 
-def run_turn(graph, inp, config, out: Console | None = None):
-    """Stream one turn (tokens as they arrive); handle approval interrupts."""
+def ask_approval(out: Console, req: dict, auto_allow: set[str]) -> bool:
+    """Prompt y / n / a(lways this session). Returns the decision."""
+    if req["tool"] in auto_allow:
+        out.print(f"[dim]auto-approved: {req['tool']} (allowed for this session)[/]")
+        return True
+    out.print(Panel(approval_text(req), title="Approve?", border_style="yellow"))
+    # parentheses, not square brackets: Rich would read [y] as a markup tag
+    answer = out.input("[yellow]Allow? (y)es / (n)o / (a)lways for "
+                       f"{req['tool']} this session: [/]").strip().lower()
+    if answer.startswith("a"):
+        auto_allow.add(req["tool"])
+        return True
+    return answer.startswith("y")
+
+
+def repair_dangling(graph, config) -> bool:
+    """If the last message is a tool call with no result (Ctrl+C mid-turn, or a
+    session abandoned at an approval prompt), answer it so the history stays valid.
+    Providers reject a tool call that is never followed by its result."""
+    msgs = graph.get_state(config).values.get("messages", [])
+    if not msgs or msgs[-1].type != "ai" or not getattr(msgs[-1], "tool_calls", None):
+        return False
+    results = [ToolMessage("Interrupted by user; not executed.", tool_call_id=c["id"],
+                           name=c["name"]) for c in msgs[-1].tool_calls]
+    graph.update_state(config, {"messages": results}, as_node="tools")
+    return True
+
+
+def run_turn(graph, inp, config, out: Console | None = None,
+             auto_allow: set[str] | None = None):
+    """Stream one turn (live Markdown as tokens arrive); handle approval interrupts."""
     out = out or console
-    while True:
-        interrupted = None
-        streamed = False             # agent text already printed token by token
-        open_line = False            # a streamed line is still unterminated
-        for mode, data in graph.stream(inp, config, stream_mode=["messages", "updates"]):
-            if mode == "messages":
-                chunk, meta = data
-                if meta.get("langgraph_node") == "agent" and chunk.text:
-                    out.print(chunk.text, end="", markup=False, highlight=False)
-                    streamed = True
-                    open_line = True
-                continue
-            for node, update in data.items():
-                if node == "__interrupt__":
-                    interrupted = update[0].value
+    auto_allow = auto_allow if auto_allow is not None else set()
+    view = StreamView(out)
+    try:
+        while True:
+            interrupted = None
+            view.thinking()
+            for mode, data in graph.stream(inp, config, stream_mode=["messages", "updates"]):
+                if mode == "messages":
+                    chunk, meta = data
+                    if meta.get("langgraph_node") == "agent" and chunk.text:
+                        view.token(chunk.text)
                     continue
-                if not update:  # e.g. the compact node had nothing to do
-                    continue
-                for m in update.get("messages", []):
-                    if open_line:
-                        out.print()
-                        open_line = False
-                    if node == "agent":
-                        for c in m.tool_calls:
-                            out.print(f"[cyan]-> {c['name']}[/] {c['args']}")
-                        if m.text and not streamed:  # non-streaming fallback
-                            out.print(Markdown(m.text))
-                        streamed = False
-                    else:
-                        out.print(f"[dim]{str(m.content)[:300]}[/]")
-        if open_line:
-            out.print()
-        if not interrupted:
-            return
-        out.print(Panel(approval_text(interrupted), title="Approve?", border_style="yellow"))
-        ok = out.input("[yellow]Allow? (y/n) [/]").strip().lower().startswith("y")
-        inp = Command(resume=ok)
+                for node, update in data.items():
+                    if node == "__interrupt__":
+                        interrupted = update[0].value
+                        continue
+                    if not update:  # e.g. the compact node had nothing to do
+                        continue
+                    for m in update.get("messages", []):
+                        view.end_message()
+                        if node == "agent":
+                            for c in m.tool_calls:
+                                view.print(f"[cyan]-> {c['name']}[/] {c['args']}")
+                            if m.text and not view.streamed:  # non-streaming fallback
+                                view.print(Markdown(m.text))
+                            view.streamed = False
+                        else:
+                            view.print(f"[dim]{str(m.content)[:300]}[/]")
+                    if node == "tools":
+                        view.thinking()  # model is about to be called again
+            view.close()
+            if not interrupted:
+                return
+            inp = Command(resume=ask_approval(out, interrupted, auto_allow))
+    finally:
+        view.close()
 
 
 def print_trace(thread: str, out: Console | None = None):
@@ -116,13 +147,29 @@ def main():
     registry = load_extensions(dirs, reserved_tools={t.name for t in TOOLS})
     for path, err in registry.errors.items():
         console.print(f"[red]extension failed:[/] {path}: {err}")
+
     model_name = None
     graph = build_graph(saver, registry=registry)
     thread = str(uuid.uuid4())[:8]
-    console.print(f"[bold]minipi[/] session [green]{thread}[/]  (/help for commands)")
+    auto_allow: set[str] = set()   # tools the user chose to always allow this session
+    ctx_tokens = 0                 # rough size of the current history, for the status bar
+
+    def commands() -> dict[str, str]:
+        return {**BUILTIN_COMMANDS, **{n: c.help for n, c in registry.commands.items()}}
+
+    def toolbar() -> str:
+        model = model_name or os.getenv("MINIPI_MODEL", "gemini-2.5-flash")
+        allowed = f" | always-allow: {','.join(sorted(auto_allow))}" if auto_allow else ""
+        return (f" {model} | session {thread} | ctx ~{ctx_tokens} tok{allowed} | "
+                f"{Path.cwd().name} | Enter send, Alt+Enter newline, /help ")
+
+    read_line = make_reader(commands, toolbar)
+    console.print(f"[bold]minipi[/] session [green]{thread}[/]  "
+                  "(/help for commands, Tab completes, Alt+Enter for a new line)")
+
     while True:
         try:
-            text = console.input("[bold magenta]> [/]").strip()
+            text = read_line().strip()
         except (EOFError, KeyboardInterrupt):
             break
         if not text:
@@ -147,11 +194,11 @@ def main():
         if text.startswith("/") and text[1:].split(maxsplit=1)[0] in registry.commands:
             name, _, arg = text[1:].partition(" ")
             try:
-                out = registry.commands[name].fn(arg.strip())
+                result = registry.commands[name].fn(arg.strip())
             except Exception as e:
-                out = f"[red]command failed:[/] {e}"
-            if out:
-                console.print(out)
+                result = f"[red]command failed:[/] {e}"
+            if result:
+                console.print(result)
             continue
         if text.startswith("/model"):
             name = text[6:].strip()
@@ -167,15 +214,19 @@ def main():
             continue
         if text == "/new":
             thread = str(uuid.uuid4())[:8]
+            auto_allow.clear()
+            ctx_tokens = 0
             console.print(f"new session {thread}")
             continue
         if text.startswith("/resume "):
             thread = text.split(maxsplit=1)[1]
+            auto_allow.clear()
             console.print(f"resumed {thread}")
             continue
         if text == "/trace":
             print_trace(thread)
             continue
+
         config = {"configurable": {"thread_id": thread}}
         if tracing.enabled():
             config["callbacks"] = [tracing.TraceHandler(tracing.trace_path(thread))]
@@ -189,10 +240,20 @@ def main():
             else:
                 graph.update_state(config, upd, as_node="compact")
                 after = graph.get_state(config).values["messages"]
+                ctx_tokens = estimate_tokens(after)
                 console.print(f"compacted: ~{estimate_tokens(msgs)} -> "
-                              f"~{estimate_tokens(after)} tokens (+ summary)")
+                              f"~{ctx_tokens} tokens (+ summary)")
             continue
-        run_turn(graph, {"messages": [("user", text)]}, config)
+
+        if repair_dangling(graph, config):
+            console.print("[dim]closed an unfinished tool call from a previous interruption[/]")
+        try:
+            run_turn(graph, {"messages": [("user", text)]}, config, auto_allow=auto_allow)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]interrupted[/]")
+            repair_dangling(graph, config)
+        msgs = graph.get_state(config).values.get("messages", [])
+        ctx_tokens = estimate_tokens(msgs)
 
 
 if __name__ == "__main__":

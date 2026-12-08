@@ -9,6 +9,7 @@ dependencies = [
   "langchain>=0.3",
   "langchain-google-genai>=2.1",
   "rich",
+  "prompt_toolkit>=3",
   "python-dotenv",
 ]
 
