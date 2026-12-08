@@ -174,7 +174,7 @@ minipi-eval --task fix_bug       # one task
 ```
 
 It reports pass/fail, tool calls, tokens and time per task. Latest full run: **8/8 passed,
-about 12.6k tokens total** (Gemini 2.5 Flash; results vary between runs since the model is
+about 17.6k tokens total** (Gemini 2.5 Flash; results vary between runs since the model is
 non-deterministic, and these are small tasks, not a benchmark).
 
 ### What the evals found

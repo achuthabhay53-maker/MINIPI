@@ -49,15 +49,29 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
     return f"Edited {path}"
 
 
+NOISE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+              ".mypy_cache", ".ruff_cache", ".idea", ".vscode"}
+
+
+def _is_noise(rel: Path) -> bool:
+    """True for files inside cache/build/VCS folders, compiled files, egg-info."""
+    return (any(part in NOISE_DIRS or part.endswith(".egg-info") for part in rel.parts)
+            or rel.suffix in {".pyc", ".pyo"})
+
+
 @tool
 def list_files(pattern: str = "**/*") -> str:
     """List workspace files matching a glob pattern, relative to the workspace root.
     '*.py' matches only the top-level folder; use '**/*.py' to include every
-    subdirectory. The default '**/*' lists everything."""
+    subdirectory. The default '**/*' lists everything except build/cache noise
+    (.git, .venv, node_modules, __pycache__, caches, *.egg-info, *.pyc)."""
     r = root()
-    files = [str(p.relative_to(r)) for p in r.glob(pattern)
-             if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts]
-    return "\n".join(sorted(files)[:200]) or "(no matches)"
+    files = sorted(str(p.relative_to(r)) for p in r.glob(pattern)
+                   if p.is_file() and not _is_noise(p.relative_to(r)))
+    out = "\n".join(files[:200]) or "(no matches)"
+    if len(files) > 200:
+        out += f"\n... ({len(files) - 200} more; use a narrower pattern)"
+    return out
 
 
 @tool

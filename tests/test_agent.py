@@ -81,3 +81,8 @@ def test_system_prompt_states_platform_and_shell():
     import platform
     assert platform.system() in SYSTEM.content
     assert "bash tool runs commands through" in SYSTEM.content
+
+
+def test_system_prompt_encourages_exploring_not_asking():
+    from minipi.agent import SYSTEM
+    assert "explore it" in SYSTEM.content and "Do not ask the user which file" in SYSTEM.content

@@ -27,6 +27,10 @@ SYSTEM = SystemMessage(
     "Prefer the built-in tools (list_files, read_file, edit_file) over shell "
     "commands for inspecting and changing files, since shell syntax is "
     "platform-specific. Never guess facts you can check with a tool. "
+    "Be proactive: when asked to explain, review or understand code, explore it "
+    "yourself (list files, then read the main ones) and give a concrete answer "
+    "that names specific files and functions. Do not ask the user which file to "
+    "look at unless the request is genuinely ambiguous. "
     + _environment_note()
 )
 DEFAULT_COMPACT_TOKENS = 30_000

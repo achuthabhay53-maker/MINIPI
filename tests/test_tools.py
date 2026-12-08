@@ -61,3 +61,19 @@ def test_edit_file_blocks_path_escape():
 
 def test_edit_file_is_approval_gated():
     assert "edit_file" in DANGEROUS
+
+
+def test_list_files_hides_cache_and_build_noise(workspace):
+    for p in ["app.py", "src/util.py", ".pytest_cache/v/x", "pkg/__pycache__/m.cpython-313.pyc",
+              "proj.egg-info/PKG-INFO", "node_modules/a/index.js", ".venv/lib/x.py",
+              "stray.pyc"]:
+        write_file.invoke({"path": p, "content": ""})
+    listed = list_files.invoke({}).replace(chr(92), "/").split("\n")  # chr(92) = backslash
+    assert listed == ["app.py", "src/util.py"]
+
+
+def test_list_files_reports_truncation(workspace):
+    for i in range(205):
+        write_file.invoke({"path": f"f{i:03}.txt", "content": ""})
+    out = list_files.invoke({})
+    assert "5 more" in out and out.count("\n") == 200
