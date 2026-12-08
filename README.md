@@ -57,7 +57,7 @@ path\to\minipi\.venv\Scripts\minipi.exe
 | `MINIPI_COMPACT_TOKENS` | History size that triggers compaction, default `30000` |
 
 Commands inside the CLI: `/help`, `/new`, `/resume <id>`, `/model <name>`,
-`/compact`, `/extensions`, `/exit`.
+`/compact`, `/trace`, `/extensions`, `/exit`.
 
 ## How it works
 
@@ -119,6 +119,31 @@ A broken extension is skipped and rolled back rather than crashing the agent, ex
 cannot replace built-in tools, and a hook that crashes blocks the call (fail closed).
 A full example is in [examples/extensions/git_tools.py](examples/extensions/git_tools.py).
 
+## Tracing and observability
+
+Every model call and tool call is recorded to `~/.minipi/traces/<session>.jsonl` with
+duration, token counts, and truncated input/output. It needs no account and no network.
+`/trace` summarizes the current session:
+
+```
+trace C:\Users\you\.minipi\traces\5d4b6b6e.jsonl
+  model calls: 2  (1.6s)   tokens: 603 in / 61 out (664 total)
+  tool calls:  1  (0.0s)   errors: 0
+    read_file: 1 calls, 2 ms
+```
+
+Traces include file contents and command output (truncated to 500 characters per field)
+and stay on your machine. Turn them off with `MINIPI_TRACE=0`.
+
+For hosted traces with a UI, LangGraph supports LangSmith through environment variables
+alone, with no code changes (not tested in this repo):
+
+```
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=...
+LANGSMITH_PROJECT=minipi
+```
+
 ## Testing and evals
 
 **Unit tests** need no API key; they drive the real graph with scripted fake models:
@@ -176,7 +201,7 @@ re-running.
 - Compaction cannot cut inside a single very long turn (no safe boundary), only between turns.
 - Gemini only; the model layer is LangChain's, so adding providers is a small change but
   is untested here.
-- Not yet implemented: tracing (LangSmith/Langfuse), MCP client support, sub-agents.
+- Not yet implemented: MCP client support, sub-agents.
 
 ## Project layout
 
@@ -185,6 +210,7 @@ minipi/
   agent.py        LangGraph graph, system prompt, approval gate
   tools.py        built-in tools and the dangerous-tool set
   compaction.py   history summarization
+  tracing.py      local JSONL tracing (callback handler)
   plugins.py      extension loader and API
   cli.py          terminal UI, streaming, slash commands
   evals/          eval tasks and runner

@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 
+from . import tracing
 from .agent import build_graph, make_model
 from .compaction import compact_state, estimate_tokens
 from .plugins import GLOBAL_DIR, load_extensions, project_dir
@@ -20,7 +21,8 @@ from .tools import TOOLS
 BUILTIN_COMMANDS = {
     "new": "start a new session", "resume": "resume <id>: switch to a session",
     "compact": "summarize older history now", "extensions": "list loaded extensions",
-    "model": "model <name>: switch model (keeps session)", "help": "show commands", "exit": "quit",
+    "model": "model <name>: switch model (keeps session)",
+    "trace": "show model/tool call stats for this session", "help": "show commands", "exit": "quit",
 }
 
 console = Console()
@@ -77,6 +79,26 @@ def run_turn(graph, inp, config, out: Console | None = None):
         out.print(Panel(approval_text(interrupted), title="Approve?", border_style="yellow"))
         ok = out.input("[yellow]Allow? (y/n) [/]").strip().lower().startswith("y")
         inp = Command(resume=ok)
+
+
+def print_trace(thread: str, out: Console | None = None):
+    """Summarize this session's trace: totals, then per-tool stats."""
+    out = out or console
+    path = tracing.trace_path(thread)
+    events = tracing.load_events(path)
+    if not events:
+        out.print("no trace yet" if tracing.enabled() else "tracing is off (MINIPI_TRACE=0)")
+        return
+    s = tracing.summarize(events)
+    out.print(f"[bold]trace[/] {path}")
+    out.print(f"  model calls: {s['llm_calls']}  ({s['llm_ms'] / 1000:.1f}s)   "
+              f"tokens: {s['input_tokens']} in / {s['output_tokens']} out "
+              f"({s['total_tokens']} total)")
+    out.print(f"  tool calls:  {s['tool_calls']}  ({s['tool_ms'] / 1000:.1f}s)   "
+              f"errors: {s['errors']}")
+    for name, row in sorted(s["by_tool"].items()):
+        err = f", [red]{row['errors']} failed[/]" if row["errors"] else ""
+        out.print(f"    {name}: {row['calls']} calls, {row['ms']:.0f} ms{err}")
 
 
 def main():
@@ -151,7 +173,12 @@ def main():
             thread = text.split(maxsplit=1)[1]
             console.print(f"resumed {thread}")
             continue
+        if text == "/trace":
+            print_trace(thread)
+            continue
         config = {"configurable": {"thread_id": thread}}
+        if tracing.enabled():
+            config["callbacks"] = [tracing.TraceHandler(tracing.trace_path(thread))]
         if text == "/compact":
             values = graph.get_state(config).values
             msgs = values.get("messages", [])
