@@ -42,13 +42,30 @@ copy .env.example .env            # then add GOOGLE_API_KEY
 ```
 
 Run it from the folder you want the agent to work in (the agent can only touch
-files under the directory where you start it). There are two front ends over the same agent:
+files under the directory where you start it). The simplest way is its own window:
 
 ```powershell
 cd path\to\your\project
-path\to\minipi\.venv\Scripts\minipi.exe        # line-based CLI (history, completion, status bar)
-path\to\minipi\.venv\Scripts\minipi-tui.exe    # full-screen app: chat, sidebar, approval dialogs
+path\to\minipi\.venv\Scripts\minipi-window.exe   # opens minipi in a separate terminal window
 ```
+
+That window uses the **plain** look: an ordinary `minipi>` prompt with up-arrow history and
+Tab completion, answers as plain text, and approvals as a `y / n / a` question. There are
+no colors, boxes, spinner or status bar. If minipi crashes, the window stays open so you can
+read the error.
+
+Other ways to run the same agent, in any terminal:
+
+```powershell
+minipi --plain     # the plain look, in the current terminal
+minipi             # colored CLI: live Markdown, spinner, status bar
+minipi-tui         # full-screen app: chat, sidebar, approval dialogs
+minipi-window --fancy   # separate window with the colored CLI
+```
+
+On macOS `minipi-window` opens Terminal.app; on Linux it uses the first of
+`x-terminal-emulator`, `gnome-terminal`, `konsole` or `xterm` (both untested).
+Set `MINIPI_PLAIN=1` to make plain the default everywhere.
 
 **Full-screen app keys:** Enter sends, **Esc** stops a running turn, `Ctrl+N` new session,
 `Ctrl+L` clear screen, `F2` toggles the sidebar, `Ctrl+Q` quits. Approvals open a dialog
@@ -235,7 +252,8 @@ minipi/
   tracing.py      local JSONL tracing (callback handler)
   plugins.py      extension loader and API
   turn.py         shared streaming + approval loop (UI-agnostic `drive_turn`)
-  cli.py          line-based front end: chat loop, slash commands
+  cli.py          line-based front end (plain or colored): chat loop, slash commands
+  launch.py       minipi-window: opens minipi in its own terminal window
   ui.py           line editor (history, completion) and live streaming view
   tui.py          full-screen Textual front end (worker thread + modal approvals)
   evals/          eval tasks and runner

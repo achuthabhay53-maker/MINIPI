@@ -85,14 +85,14 @@ class SlashCompleter:
 
 
 def make_reader(get_commands: Callable[[], dict[str, str]],
-                toolbar: Callable[[], str]) -> Callable[[], str]:
+                toolbar: Callable[[], str], plain: bool = False) -> Callable[[], str]:
     """Return read_line(). Uses prompt_toolkit in a real terminal, plain input() otherwise.
 
     Enter sends. Alt+Enter, Esc then Enter, or Ctrl+J inserts a newline.
     Up/Down browse history (persisted across runs); Tab completes /commands.
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return lambda: input("> ")
+        return lambda: input("minipi> " if plain else "> ")
 
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -114,6 +114,16 @@ def make_reader(get_commands: Callable[[], dict[str, str]],
 
     class _Completer(SlashCompleter, Completer):
         pass
+
+    if plain:
+        # Like a normal shell prompt: up-arrow history and Tab completion only.
+        # No colors, no pop-up while typing, no suggestions, no status bar.
+        plain_session = PromptSession(
+            history=FileHistory(str(HISTORY_FILE)),
+            completer=_Completer(get_commands),
+            complete_while_typing=False,
+        )
+        return lambda: plain_session.prompt("minipi> ")
 
     session = PromptSession(
         history=FileHistory(str(HISTORY_FILE)),

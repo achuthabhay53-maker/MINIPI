@@ -18,6 +18,7 @@ dependencies = [
 minipi = "minipi.cli:main"
 minipi-eval = "minipi.evals.runner:main"
 minipi-tui = "minipi.tui:main"
+minipi-window = "minipi.launch:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]

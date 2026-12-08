@@ -1,6 +1,8 @@
 """Terminal UI: chat loop with streaming, approvals, history, completion, status bar."""
+import argparse
 import os
 import sqlite3
+import sys
 import uuid
 from pathlib import Path
 
@@ -72,6 +74,63 @@ class RichTurnUI:
         self.view.close()
 
 
+class PlainTurnUI:
+    """TurnUI that looks like an ordinary terminal program: plain text only.
+    No colors, boxes, spinner or Markdown rendering; answers stream as raw text."""
+
+    def __init__(self, write=None, read=input):
+        self.write = write or (lambda s: (sys.stdout.write(s), sys.stdout.flush()))
+        self.read = read
+        self._open = False  # a streamed answer is mid-line
+
+    def _line(self, text=""):
+        self.end_message()
+        self.write(text + "\n")
+
+    def thinking(self):
+        pass
+
+    def token(self, text):
+        self.write(text)
+        self._open = not text.endswith("\n")
+
+    def end_message(self):
+        if self._open:
+            self.write("\n")
+            self._open = False
+
+    def message(self, text):
+        self._line(text)
+
+    def tool_call(self, name, args):
+        self._line(f"-> {name} {args}")
+
+    def tool_result(self, name, content):
+        lines = content.strip().splitlines() or [""]
+        shown = [ln[:200] for ln in lines[:5]]
+        if len(lines) > 5:
+            shown.append(f"... ({len(lines) - 5} more lines)")
+        for ln in shown:
+            self._line("   " + ln)
+
+    def notice(self, text):
+        self._line(text)
+
+    def approve(self, req):
+        self._line()
+        for ln in approval_text(req).splitlines():
+            self._line("  " + ln)
+        answer = self.read(f"Allow {req['tool']}? (y = yes, n = no, a = always this session) ")
+        answer = answer.strip().lower()
+        return "always" if answer.startswith("a") else "yes" if answer.startswith("y") else "no"
+
+    def cancelled(self):
+        return False
+
+    def finish(self):
+        self.end_message()
+
+
 def ask_approval(out: Console, req: dict, auto_allow: set[str]) -> bool:
     """Prompt y / n / a(lways this session). Returns the decision."""
     return resolve_approval(RichTurnUI(out), req, auto_allow)
@@ -103,7 +162,39 @@ def print_trace(thread: str, out: Console | None = None):
         out.print(f"    {name}: {row['calls']} calls, {row['ms']:.0f} ms{err}")
 
 
-def main():
+def main(argv=None):
+    ap =argparse.ArgumentParser(prog="minipi", description="minimal coding agent")
+    ap.add_argument("--plain", action="store_true",
+                    help="plain terminal look: no colors, boxes, spinner or status bar")
+    ap.add_argument("--hold-on-error", action="store_true",
+                    help="if minipi crashes, keep the window open to show the error")
+    args = ap.parse_args(argv)
+    if args.hold_on_error:
+        try:
+            _run(args)
+        except (SystemExit, KeyboardInterrupt):
+            raise
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            input("minipi crashed (details above). Press Enter to close this window.")
+            raise SystemExit(1)
+    else:
+        _run(args)
+
+
+def _run(args):
+    global console
+    plain = args.plain or os.getenv("MINIPI_PLAIN") == "1"
+    if plain:
+        # soft_wrap: let the terminal wrap long lines itself, like any normal program
+        console = Console(color_system=None, highlight=False, emoji=False, soft_wrap=True)
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.kernel32.SetConsoleTitleW(f"minipi - {Path.cwd().name}")
+            except Exception:
+                pass
     load_dotenv()
     db = Path.home() / ".minipi" / "sessions.db"
     db.parent.mkdir(exist_ok=True)
@@ -134,9 +225,13 @@ def main():
         return (f" {model} | session {thread} | ctx ~{ctx_tokens} tok{allowed} | "
                 f"{Path.cwd().name} | Enter send, Alt+Enter newline, /help ")
 
-    read_line = make_reader(commands, toolbar)
-    console.print(f"[bold]minipi[/] session [green]{thread}[/]  "
-                  "(/help for commands, Tab completes, Alt+Enter for a new line)")
+    read_line = make_reader(commands, toolbar, plain=plain)
+    if plain:
+        console.print(f"minipi - session {thread} - working in {Path.cwd()}")
+        console.print("Type a request, /help for commands, /exit to quit.")
+    else:
+        console.print(f"[bold]minipi[/] session [green]{thread}[/]  "
+                      "(/help for commands, Tab completes, Alt+Enter for a new line)")
 
     while True:
         try:
@@ -219,7 +314,8 @@ def main():
         if repair_dangling(graph, config):
             console.print("[dim]closed an unfinished tool call from a previous interruption[/]")
         try:
-            run_turn(graph, {"messages": [("user", text)]}, config, auto_allow=auto_allow)
+            ui = PlainTurnUI() if plain else RichTurnUI(console)
+            drive_turn(graph, {"messages": [("user", text)]}, config, ui, auto_allow)
         except KeyboardInterrupt:
             console.print("\n[yellow]interrupted[/]")
             repair_dangling(graph, config)
