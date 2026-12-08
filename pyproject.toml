@@ -10,12 +10,14 @@ dependencies = [
   "langchain-google-genai>=2.1",
   "rich",
   "prompt_toolkit>=3",
+  "textual>=0.80",
   "python-dotenv",
 ]
 
 [project.scripts]
 minipi = "minipi.cli:main"
 minipi-eval = "minipi.evals.runner:main"
+minipi-tui = "minipi.tui:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]

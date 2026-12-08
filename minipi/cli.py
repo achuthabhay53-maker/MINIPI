@@ -1,14 +1,11 @@
 """Terminal UI: chat loop with streaming, approvals, history, completion, status bar."""
-import difflib
 import os
 import sqlite3
 import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langchain_core.messages import ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -18,6 +15,7 @@ from .agent import build_graph, make_model
 from .compaction import compact_state, estimate_tokens
 from .plugins import GLOBAL_DIR, load_extensions, project_dir
 from .tools import TOOLS
+from .turn import approval_text, drive_turn, repair_dangling, resolve_approval
 from .ui import StreamView, make_reader
 
 BUILTIN_COMMANDS = {
@@ -31,85 +29,58 @@ BUILTIN_COMMANDS = {
 console = Console()
 
 
-def approval_text(req: dict) -> str:
-    """Human-readable approval prompt; edits are shown as a unified diff."""
-    args = req["args"]
-    if req["tool"] == "edit_file":
-        diff = difflib.unified_diff(
-            args.get("old_string", "").splitlines(), args.get("new_string", "").splitlines(),
-            "before", "after", lineterm="", n=2)
-        return f"edit_file {args.get('path')}\n" + "\n".join(diff)
-    return f"{req['tool']}\n{args}"
+class RichTurnUI:
+    """TurnUI for the line-based CLI: spinner, live Markdown, Rich panels."""
+
+    def __init__(self, out: Console):
+        self.out = out
+        self.view = StreamView(out)
+
+    def thinking(self):
+        self.view.thinking()
+
+    def token(self, text):
+        self.view.token(text)
+
+    def end_message(self):
+        self.view.end_message()
+
+    def message(self, text):
+        self.view.print(Markdown(text))
+
+    def tool_call(self, name, args):
+        self.view.print(f"[cyan]-> {name}[/] {args}")
+
+    def tool_result(self, name, content):
+        self.view.print(f"[dim]{content[:300]}[/]")
+
+    def notice(self, text):
+        self.view.print(f"[dim]{text}[/]")
+
+    def approve(self, req):
+        self.view.close()
+        self.out.print(Panel(approval_text(req), title="Approve?", border_style="yellow"))
+        # parentheses, not square brackets: Rich would read [y] as a markup tag
+        answer = self.out.input("[yellow]Allow? (y)es / (n)o / (a)lways for "
+                                f"{req['tool']} this session: [/]").strip().lower()
+        return "always" if answer.startswith("a") else "yes" if answer.startswith("y") else "no"
+
+    def cancelled(self):
+        return False
+
+    def finish(self):
+        self.view.close()
 
 
 def ask_approval(out: Console, req: dict, auto_allow: set[str]) -> bool:
     """Prompt y / n / a(lways this session). Returns the decision."""
-    if req["tool"] in auto_allow:
-        out.print(f"[dim]auto-approved: {req['tool']} (allowed for this session)[/]")
-        return True
-    out.print(Panel(approval_text(req), title="Approve?", border_style="yellow"))
-    # parentheses, not square brackets: Rich would read [y] as a markup tag
-    answer = out.input("[yellow]Allow? (y)es / (n)o / (a)lways for "
-                       f"{req['tool']} this session: [/]").strip().lower()
-    if answer.startswith("a"):
-        auto_allow.add(req["tool"])
-        return True
-    return answer.startswith("y")
-
-
-def repair_dangling(graph, config) -> bool:
-    """If the last message is a tool call with no result (Ctrl+C mid-turn, or a
-    session abandoned at an approval prompt), answer it so the history stays valid.
-    Providers reject a tool call that is never followed by its result."""
-    msgs = graph.get_state(config).values.get("messages", [])
-    if not msgs or msgs[-1].type != "ai" or not getattr(msgs[-1], "tool_calls", None):
-        return False
-    results = [ToolMessage("Interrupted by user; not executed.", tool_call_id=c["id"],
-                           name=c["name"]) for c in msgs[-1].tool_calls]
-    graph.update_state(config, {"messages": results}, as_node="tools")
-    return True
+    return resolve_approval(RichTurnUI(out), req, auto_allow)
 
 
 def run_turn(graph, inp, config, out: Console | None = None,
              auto_allow: set[str] | None = None):
     """Stream one turn (live Markdown as tokens arrive); handle approval interrupts."""
-    out = out or console
-    auto_allow = auto_allow if auto_allow is not None else set()
-    view = StreamView(out)
-    try:
-        while True:
-            interrupted = None
-            view.thinking()
-            for mode, data in graph.stream(inp, config, stream_mode=["messages", "updates"]):
-                if mode == "messages":
-                    chunk, meta = data
-                    if meta.get("langgraph_node") == "agent" and chunk.text:
-                        view.token(chunk.text)
-                    continue
-                for node, update in data.items():
-                    if node == "__interrupt__":
-                        interrupted = update[0].value
-                        continue
-                    if not update:  # e.g. the compact node had nothing to do
-                        continue
-                    for m in update.get("messages", []):
-                        view.end_message()
-                        if node == "agent":
-                            for c in m.tool_calls:
-                                view.print(f"[cyan]-> {c['name']}[/] {c['args']}")
-                            if m.text and not view.streamed:  # non-streaming fallback
-                                view.print(Markdown(m.text))
-                            view.streamed = False
-                        else:
-                            view.print(f"[dim]{str(m.content)[:300]}[/]")
-                    if node == "tools":
-                        view.thinking()  # model is about to be called again
-            view.close()
-            if not interrupted:
-                return
-            inp = Command(resume=ask_approval(out, interrupted, auto_allow))
-    finally:
-        view.close()
+    drive_turn(graph, inp, config, RichTurnUI(out or console), auto_allow)
 
 
 def print_trace(thread: str, out: Console | None = None):

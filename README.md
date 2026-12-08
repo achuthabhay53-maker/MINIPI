@@ -42,12 +42,19 @@ copy .env.example .env            # then add GOOGLE_API_KEY
 ```
 
 Run it from the folder you want the agent to work in (the agent can only touch
-files under the directory where you start it):
+files under the directory where you start it). There are two front ends over the same agent:
 
 ```powershell
 cd path\to\your\project
-path\to\minipi\.venv\Scripts\minipi.exe
+path\to\minipi\.venv\Scripts\minipi.exe        # line-based CLI (history, completion, status bar)
+path\to\minipi\.venv\Scripts\minipi-tui.exe    # full-screen app: chat, sidebar, approval dialogs
 ```
+
+**Full-screen app keys:** Enter sends, **Esc** stops a running turn, `Ctrl+N` new session,
+`Ctrl+L` clear screen, `F2` toggles the sidebar, `Ctrl+Q` quits. Approvals open a dialog
+(`y` allow, `a` always for this tool this session, `n` deny) showing a highlighted diff for
+edits, the command for `bash`, or the file content for writes. The sidebar shows the session,
+a context meter that fills toward the compaction limit, token/tool-call usage, and a tool log.
 
 | Setting (`.env`) | Meaning |
 |---|---|
@@ -56,8 +63,8 @@ path\to\minipi\.venv\Scripts\minipi.exe
 | `MINIPI_MODEL` | Model name, default `gemini-2.5-flash` |
 | `MINIPI_COMPACT_TOKENS` | History size that triggers compaction, default `30000` |
 
-Commands inside the CLI: `/help`, `/new`, `/resume <id>`, `/model <name>`,
-`/compact`, `/trace`, `/extensions`, `/exit`.
+Commands in both front ends: `/help`, `/new`, `/resume <id>`, `/model <name>`,
+`/compact`, `/trace`, `/extensions`, `/exit` (plus `/clear` in the full-screen app).
 
 ## How it works
 
@@ -83,6 +90,12 @@ flowchart LR
 - **Tools.** `read_file`, `write_file`, `edit_file`, `list_files`, `bash`. The file tools
   refuse paths outside the working directory. `edit_file` does an exact, unique-match
   replacement and rejects missing, ambiguous or empty matches.
+- **Two front ends, one loop.** The streaming + approval logic lives once in `turn.py`
+  (`drive_turn`), behind a small `TurnUI` interface. The Rich CLI and the Textual app each
+  implement it, so safety behaviour (approvals, "always", cancellation) cannot drift
+  between them. The Textual app runs the agent in a worker thread and marshals every
+  screen update back to the UI thread; quitting while an approval dialog is open releases
+  the worker instead of hanging.
 - **Human in the loop.** `write_file`, `edit_file` and `bash` pause the graph with
   LangGraph's `interrupt()`. The approval pass runs before any tool executes, so a
   resumed graph never repeats a side effect. Edits are shown as a diff.
@@ -221,8 +234,10 @@ minipi/
   compaction.py   history summarization
   tracing.py      local JSONL tracing (callback handler)
   plugins.py      extension loader and API
-  cli.py          chat loop, approvals, slash commands
+  turn.py         shared streaming + approval loop (UI-agnostic `drive_turn`)
+  cli.py          line-based front end: chat loop, slash commands
   ui.py           line editor (history, completion) and live streaming view
+  tui.py          full-screen Textual front end (worker thread + modal approvals)
   evals/          eval tasks and runner
 tests/            pytest suite (no API key needed)
 examples/extensions/
