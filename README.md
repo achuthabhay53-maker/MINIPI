@@ -1,25 +1,193 @@
 # minipi
-Minimal terminal coding agent: LangGraph + LangChain + Gemini.
-Inspired by earendil-works/pi (design inspiration only).
 
-## Setup
-    python -m venv .venv && .venv\Scripts\activate
-    pip install -e .
-    copy .env.example .env   # add your key
-    minipi
+A small terminal coding agent built with **LangGraph**, **LangChain** and **Gemini**.
+It reads and edits files and runs commands in your project, and asks before anything
+that changes your machine.
 
-## Features
-- LangGraph loop (agent -> tools -> agent) with token streaming
-- Tools: read_file, write_file, edit_file (diff shown at approval), list_files, bash (paths sandboxed to the workspace)
-- Human-in-the-loop approval for write_file / bash via `interrupt()`
-- Persistent sessions in SQLite (/new, /resume <id>)
-- Context compaction: when history exceeds `MINIPI_COMPACT_TOKENS` (default 30000),
-  older turns are summarized into a running summary; `/compact` forces it
-- Eval harness: `minipi-eval` runs 8 tasks and reports pass/fail, tool calls, tokens
-- Tests: `pip install -e ".[dev]" && pytest` (no API key needed)
-- Extensions: drop a `.py` with `register(api)` into `~/.minipi/extensions/` (or
-  `./.minipi/extensions/`, loaded only after you confirm). Extensions can add tools
-  (optionally approval-gated), slash commands, system-prompt text, and `tool_call`
-  hooks that veto calls. A broken extension is skipped, never fatal.
-  See `examples/extensions/git_tools.py`; `/extensions` lists what is loaded.
+I built it to understand how agent harnesses work end to end: the tool-calling loop,
+human-in-the-loop safety, memory limits, extensibility, and how to measure whether an
+agent actually works. The design is inspired by [pi](https://github.com/earendil-works/pi)
+(a minimal, extensible coding-agent harness). This is an independent, much smaller
+implementation in Python, and no code was copied.
 
+## What it looks like
+
+```
+> change add in calc.py to take a third argument c
+-> list_files {}
+-> read_file {'path': 'calc.py'}
+-> edit_file {'path': 'calc.py', 'old_string': 'def add(a, b):', 'new_string': 'def add(a, b, c):'}
+╭──────────────────────── Approve? ────────────────────────╮
+│ edit_file calc.py                                        │
+│ --- before                                               │
+│ +++ after                                                │
+│ @@ -1 +1 @@                                              │
+│ -def add(a, b):                                          │
+│ +def add(a, b, c):                                       │
+╰──────────────────────────────────────────────────────────╯
+Allow? (y/n) y
+Edited calc.py
+```
+
+## Quick start
+
+Requires Python 3.10+ and a Gemini API key.
+
+```powershell
+git clone <this repo> && cd minipi
+python -m venv .venv
+.venv\Scripts\activate            # macOS/Linux: source .venv/bin/activate
+pip install -e ".[dev]"
+copy .env.example .env            # then add GOOGLE_API_KEY
+```
+
+Run it from the folder you want the agent to work in (the agent can only touch
+files under the directory where you start it):
+
+```powershell
+cd path\to\your\project
+path\to\minipi\.venv\Scripts\minipi.exe
+```
+
+| Setting (`.env`) | Meaning |
+|---|---|
+| `GOOGLE_API_KEY` | Your Gemini key |
+| `MINIPI_VERTEX=1` | Use this if the key is a Vertex AI express-mode key |
+| `MINIPI_MODEL` | Model name, default `gemini-2.5-flash` |
+| `MINIPI_COMPACT_TOKENS` | History size that triggers compaction, default `30000` |
+
+Commands inside the CLI: `/help`, `/new`, `/resume <id>`, `/model <name>`,
+`/compact`, `/extensions`, `/exit`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    U([You]) --> CLI[CLI: streaming + approval prompts]
+    CLI --> G
+    subgraph G[LangGraph agent]
+        direction LR
+        C[compact] --> A[agent: Gemini + tools bound]
+        A -->|tool calls| T[tools]
+        T --> C
+        A -->|final answer| E([end])
+    end
+    T -. dangerous tool? .-> H{{interrupt: ask the user}}
+    H -. approve / deny .-> T
+    G <--> S[(SQLite checkpoints)]
+    X[Extensions] -. tools, hooks, commands, prompts .-> G
+```
+
+- **Agent loop.** A LangGraph `StateGraph`: `compact -> agent -> tools -> compact -> ...`
+  until the model answers without calling a tool.
+- **Tools.** `read_file`, `write_file`, `edit_file`, `list_files`, `bash`. The file tools
+  refuse paths outside the working directory. `edit_file` does an exact, unique-match
+  replacement and rejects missing, ambiguous or empty matches.
+- **Human in the loop.** `write_file`, `edit_file` and `bash` pause the graph with
+  LangGraph's `interrupt()`. The approval pass runs before any tool executes, so a
+  resumed graph never repeats a side effect. Edits are shown as a diff.
+- **Sessions.** State is checkpointed to SQLite (`~/.minipi/sessions.db`), so
+  `/resume <id>` continues a conversation after restarting.
+- **Context compaction.** Past `MINIPI_COMPACT_TOKENS`, older turns are summarized into a
+  running summary that is injected into the system prompt. Cuts happen only at user-message
+  boundaries, so a tool call is never separated from its result (which providers reject).
+- **Streaming.** Tokens are printed as they arrive, with a fallback for non-streaming models.
+
+### Extensions
+
+An extension is a Python file with a `register(api)` function, placed in
+`~/.minipi/extensions/` (or `./.minipi/extensions/`, loaded only after you confirm,
+because extensions run arbitrary code).
+
+```python
+from langchain_core.tools import tool
+
+@tool
+def git_commit(message: str) -> str:
+    """Stage everything and commit."""
+    ...
+
+def register(api):
+    api.add_tool(git_commit, dangerous=True)          # needs user approval
+    api.on_tool_call(lambda name, args:               # veto before the user is asked
+        "blocked" if name == "bash" and "rm -rf" in args.get("command", "") else None)
+    api.add_command("gs", lambda arg: "...", "show git status")
+    api.add_system_prompt("Only commit when the user explicitly asks.")
+```
+
+A broken extension is skipped and rolled back rather than crashing the agent, extensions
+cannot replace built-in tools, and a hook that crashes blocks the call (fail closed).
+A full example is in [examples/extensions/git_tools.py](examples/extensions/git_tools.py).
+
+## Testing and evals
+
+**Unit tests** need no API key; they drive the real graph with scripted fake models:
+
+```powershell
+pytest
+```
+
+They cover the tools (including path escapes), the approval flow (nothing runs before
+approval, denials are respected), compaction, the extension loader, streaming output and
+the eval harness itself.
+
+**Evals** run the real model on 8 small coding tasks in throwaway workspaces, auto-approving
+tools, and check the result with code (not another LLM):
+
+```powershell
+minipi-eval                      # all tasks
+minipi-eval --task fix_bug       # one task
+```
+
+It reports pass/fail, tool calls, tokens and time per task. Latest full run: **8/8 passed,
+about 12.6k tokens total** (Gemini 2.5 Flash; results vary between runs since the model is
+non-deterministic, and these are small tasks, not a benchmark).
+
+### What the evals found
+
+The first run was 7/8. `count_py_files` failed about 80% of the time, and tracing the tool
+calls showed two separate causes:
+
+1. The model wrote Unix shell pipelines (`ls | wc -l`), but on Windows `bash` runs through
+   `cmd.exe`, where they silently do nothing. **Fix:** the system prompt now states the OS
+   and shell and prefers the built-in tools over shell commands.
+2. It then called `list_files('*.py')` without knowing `*` is not recursive, and missed
+   files in subfolders. **Fix:** the tool description now explains `**/*.py`.
+
+After both fixes the task passed 5/5 runs. Fixing only the first made the failure
+consistent instead of occasional, which is why the cause was worth tracing rather than
+re-running.
+
+## Design decisions
+
+- **Approval gates over sandboxes.** The simplest effective safety control for a local agent
+  is to ask before side effects. pi deliberately has no permission system; I added one.
+- **Hooks run before approval.** A policy hook can reject a call without bothering the user.
+- **Programmatic eval checks.** Checks run the produced code or compare file contents,
+  so results do not depend on a judge model.
+- **Fake models in tests.** The graph accepts an injected model, so the full loop,
+  including interrupts, is tested offline in about 2 seconds.
+
+## Limitations
+
+- **`bash` is not sandboxed.** The path restriction applies to the file tools only; an
+  approved shell command can touch anything your user can. Approval is the control. A
+  container or VM sandbox would be the next step.
+- Compaction cannot cut inside a single very long turn (no safe boundary), only between turns.
+- Gemini only; the model layer is LangChain's, so adding providers is a small change but
+  is untested here.
+- Not yet implemented: tracing (LangSmith/Langfuse), MCP client support, sub-agents.
+
+## Project layout
+
+```
+minipi/
+  agent.py        LangGraph graph, system prompt, approval gate
+  tools.py        built-in tools and the dangerous-tool set
+  compaction.py   history summarization
+  plugins.py      extension loader and API
+  cli.py          terminal UI, streaming, slash commands
+  evals/          eval tasks and runner
+tests/            pytest suite (no API key needed)
+examples/extensions/
+```
